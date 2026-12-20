@@ -190,12 +190,21 @@ PlasmaCore.ToolTipArea {
 
     // The dragged button stays in front of the others, which slide aside below it, until its own slide into
     // the last place is over: the move transition of the list (shortDuration, raiseTimer) or its own move
-    // animation (distance dependent, moveAnimation)
-    z: mouseArea.dragging || raiseTimer.running || moveAnimation.running ? 1 : 0
+    // animation (distance dependent, moveAnimation). Only the dragged button: the others run their move
+    // animation as well, and with the same z the later ones in the list would be drawn over it.
+    z: mouseArea.dragging || settling ? 1 : 0
+
+    // true from the release of a drag until the button's last slide is over
+    property bool settling: false
 
     Timer {
         id: raiseTimer
         interval: Kirigami.Units.shortDuration
+        onTriggered: {
+            if (!moveAnimation.running) {
+                button.settling = false;
+            }
+        }
     }
 
     function publishGeometry(): void {
@@ -245,6 +254,7 @@ PlasmaCore.ToolTipArea {
 
     onDistanceDependentAnimationChanged: {
         moveAnimation.stop();
+        settling = false;
         moveShift.x = 0;
         moveShift.y = 0;
     }
@@ -279,6 +289,13 @@ PlasmaCore.ToolTipArea {
         id: moveAnimation
 
         property int duration: Kirigami.Units.longDuration
+
+        // Only at the natural end: animateMove() stops and restarts it for every further move
+        onFinished: {
+            if (!raiseTimer.running) {
+                button.settling = false;
+            }
+        }
 
         NumberAnimation {
             target: moveShift
@@ -506,6 +523,7 @@ PlasmaCore.ToolTipArea {
         onReleased: {
             button.listView.dragging = false;
             if (dragging) {
+                button.settling = true;
                 raiseTimer.restart();
             }
             // After onClicked, which follows right away and must still see that it was a drag. Released
