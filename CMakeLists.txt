@@ -18,11 +18,11 @@ include(ECMQmlModule)
 # NDEBUG for every build type except Debug, including None (package builds)
 add_compile_definitions($<$<NOT:$<CONFIG:Debug>>:NDEBUG>)
 
-find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED COMPONENTS Core Gui Qml Quick Concurrent DBus WaylandClient)
+find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED COMPONENTS Core Gui Qml Quick Concurrent WaylandClient)
 find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS I18n Service)    # ki18n_install(); application names from .desktop files
 find_package(Qt6GuiPrivate ${QT_MIN_VERSION} REQUIRED NO_MODULE)       # QNativeInterface::Private::QWaylandWindow
 find_package(Plasma REQUIRED)                                          # plasma_add_applet(), Plasma::Applet
-find_package(PlasmaWaylandProtocols 1.10 REQUIRED)                     # plasma-window-management.xml
+find_package(PlasmaWaylandProtocols 1.23 REQUIRED)                     # plasma-window-management.xml, org-kde-plasma-virtual-desktop.xml (version 4)
 
 set(APPLET_ID io.github.krokuspokus.windowiconbar)
 
@@ -46,7 +46,9 @@ plasma_add_applet(${APPLET_ID}
 
 qt6_generate_wayland_protocol_client_sources(${APPLET_ID}
     PRIVATE_CODE
-    FILES ${PLASMA_WAYLAND_PROTOCOLS_DIR}/plasma-window-management.xml
+    FILES
+        ${PLASMA_WAYLAND_PROTOCOLS_DIR}/plasma-window-management.xml
+        ${PLASMA_WAYLAND_PROTOCOLS_DIR}/org-kde-plasma-virtual-desktop.xml
 )
 
 # The generated QML type registration includes the header by its bare name
@@ -59,7 +61,6 @@ target_link_libraries(${APPLET_ID} PRIVATE
     Qt::Qml
     Qt::Quick
     Qt::Concurrent
-    Qt::DBus
     KF6::Service
     Qt::WaylandClient
 )

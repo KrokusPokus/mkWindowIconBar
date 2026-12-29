@@ -87,7 +87,7 @@ PlasmaCore.ToolTipArea {
     // created; the context menu exists only while it is open.
     function fillDesktopsMenu(menu: QtObject): void {
         const desktops = windowModel.virtualDesktops;
-        const current = windowModel.currentVirtualDesktop;
+        const current = windowModel.currentVirtualDesktop(button.index);
         const onDesktops = model.VirtualDesktops;
         const onAll = model.IsOnAllVirtualDesktops;
 

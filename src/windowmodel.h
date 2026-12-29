@@ -6,18 +6,21 @@
 
     Window list of the Plasma Wayland session, read directly from the org_kde_plasma_window_management
     protocol. The protocol handling is adapted from plasma-workspace/libtaskmanager/waylandtasksmodel.cpp.
+    The virtual desktops come from the org_kde_plasma_virtual_desktop protocol (virtualdesktopinfo.cpp there).
 
     Unlike libtaskmanager there is no matching of windows to .desktop files: every window is shown with the
     icon KWin reports for it (the icon the application set, else the one of its .desktop file, else a generic
     icon). No launchers, no startup notifications, no grouping.
 
     Optional filters, as in the task manager: only the windows of the screen the bar is on, only the windows
-    of the current virtual desktop. Hidden windows keep their place in the order and come back there.
+    of the current virtual desktop (every screen can have its own). Hidden windows keep their place in the
+    order and come back there.
 */
 
 #pragma once
 
 #include <QAbstractListModel>
+#include <QHash>
 #include <QQmlEngine>
 #include <QQuickItem> // complete type for the Q_INVOKABLE publishGeometry()
 #include <QRect>
@@ -27,6 +30,8 @@
 
 namespace WindowIconBar
 {
+class PlasmaVirtualDesktop;
+class PlasmaVirtualDesktopManagement;
 class PlasmaWindow;
 class PlasmaWindowManagement;
 }
@@ -40,11 +45,11 @@ class WindowModel : public QAbstractListModel
     // Show only the windows whose center is on the screen with this geometry (the screen of the bar)
     Q_PROPERTY(bool filterByScreen READ filterByScreen WRITE setFilterByScreen NOTIFY filterByScreenChanged)
     Q_PROPERTY(QRect screenGeometry READ screenGeometry WRITE setScreenGeometry NOTIFY screenGeometryChanged)
-    // Show only the windows of the current virtual desktop (and those on all desktops or demanding attention)
+    // Show only the windows of the virtual desktop that is current on their screen (and those on all desktops
+    // or demanding attention)
     Q_PROPERTY(bool filterByVirtualDesktop READ filterByVirtualDesktop WRITE setFilterByVirtualDesktop NOTIFY filterByVirtualDesktopChanged)
     // KWin's virtual desktops in their order, as a list of { id, name } (for the context menu)
     Q_PROPERTY(QVariantList virtualDesktops READ virtualDesktops NOTIFY virtualDesktopsChanged)
-    Q_PROPERTY(QString currentVirtualDesktop READ currentVirtualDesktop NOTIFY currentVirtualDesktopChanged)
 
 public:
     enum Roles {
@@ -81,7 +86,6 @@ public:
     bool filterByVirtualDesktop() const;
     void setFilterByVirtualDesktop(bool filter);
     QVariantList virtualDesktops() const;
-    QString currentVirtualDesktop() const;
 
     // Activates the window, or minimizes it if it already is the active one.
     Q_INVOKABLE void activateOrMinimize(int row);
@@ -94,6 +98,8 @@ public:
     Q_INVOKABLE void publishGeometry(int row, QQuickItem *item);
 
     // Context menu
+    // The virtual desktop that is current on the screen the window is on
+    Q_INVOKABLE QString currentVirtualDesktop(int row) const;
     Q_INVOKABLE void toggleMinimized(int row);
     Q_INVOKABLE void toggleMaximized(int row);
     Q_INVOKABLE void toggleKeepAbove(int row);
@@ -111,16 +117,6 @@ Q_SIGNALS:
     void screenGeometryChanged();
     void filterByVirtualDesktopChanged();
     void virtualDesktopsChanged();
-    void currentVirtualDesktopChanged();
-
-private Q_SLOTS:
-    // KWin's org.kde.KWin.VirtualDesktopManager.currentChanged
-    void setCurrentVirtualDesktop(const QString &id);
-    // Reads the current virtual desktop and the list of desktops from KWin (at start, and whenever KWin's
-    // D-Bus service appears)
-    void fetchVirtualDesktops();
-    // org.freedesktop.DBus.Properties.PropertiesChanged of KWin's VirtualDesktopManager
-    void onVirtualDesktopPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
 
 private:
     using PlasmaWindow = WindowIconBar::PlasmaWindow;
@@ -147,10 +143,20 @@ private:
     // Name of the application of a window, for the tooltip only: the Name= of its .desktop file (found by the
     // app id KWin reports), otherwise the name of its executable, otherwise the app id
     static QString applicationName(const PlasmaWindow *window);
-    // Reads the "desktops" property of KWin's VirtualDesktopManager (D-Bus type a(uss): position, id, name)
-    void setVirtualDesktopsFromDBus(const QVariant &value);
+    // Current virtual desktop of the screen the window is on, empty while unknown
+    QString currentDesktopFor(const PlasmaWindow *window) const;
+
+    void addDesktop(const QString &id, uint position);
+    void removeDesktop(const QString &id);
+    // Brings m_desktops in their order and m_virtualDesktops up to date
+    void updateVirtualDesktops();
+    void onCurrentDesktopChanged();
+    // A window may be on another screen now (it was moved, or the screens changed)
+    void onWindowScreenChanged();
 
     std::unique_ptr<WindowIconBar::PlasmaWindowManagement> m_management;
+    std::unique_ptr<WindowIconBar::PlasmaVirtualDesktopManagement> m_desktopManagement;
+    std::vector<std::unique_ptr<WindowIconBar::PlasmaVirtualDesktop>> m_desktops; // destroyed before m_desktopManagement
     // All windows that sent their initial state, in the order of the bar (owned, deleted with deleteLater()).
     // Drag and drop reorders this list, so hidden windows come back at their place.
     std::vector<PlasmaWindow *> m_windows;
@@ -159,7 +165,8 @@ private:
     bool m_filterByScreen = false;
     QRect m_screenGeometry;
     bool m_filterByVirtualDesktop = false;
-    QString m_currentVirtualDesktop; // id (UUID) of KWin's current virtual desktop, empty while unknown
+    QHash<QString, QString> m_currentDesktops; // screen (QScreen::name()) -> id of the virtual desktop shown there
+    QString m_currentDesktop; // id of the desktop activated last: for screens not in m_currentDesktops (older KWin)
     QVariantList m_virtualDesktops;  // { id, name } in KWin's order
     quint64 m_activationCounter = 0; // increases with every activation (PlasmaWindow::lastActivated)
 };

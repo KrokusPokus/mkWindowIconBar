@@ -26,8 +26,8 @@ icon.
 * Middle click: close the window
 * Tooltip as in the task manager without thumbnails: application name, window title, close button
 * Context menu: move to another virtual desktop or screen, minimize, maximize, keep above others, close
-* Options: only the windows of the current virtual desktop, only the windows of the current screen,
-  move animation with a duration that depends on the distance
+* Options: only the windows of the current virtual desktop (also with separate virtual desktops for each
+  screen), only the windows of the current screen, move animation with a duration that depends on the distance
 * Reordering by drag and drop
 * Highlighting of the active window, minimized windows and windows demanding attention,
   drawn with the task bar graphics of the Plasma theme
@@ -40,7 +40,7 @@ Not included on purpose: pinned launchers, startup notifications, grouping.
 
 * KDE Plasma 6 in a **Wayland** session (X11 is not supported)
 * For building: CMake ≥ 3.22, extra-cmake-modules, Qt ≥ 6.8 (incl. Wayland client),
-  KDE Frameworks ≥ 6.10 (KI18n, KService), libplasma, plasma-wayland-protocols
+  KDE Frameworks ≥ 6.10 (KI18n, KService), libplasma, plasma-wayland-protocols ≥ 1.23
 
 On Arch Linux:
 

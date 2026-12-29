@@ -5,20 +5,15 @@
     SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
 
     The classes PlasmaWindow and PlasmaWindowManagement are adapted from
-    plasma-workspace/libtaskmanager/waylandtasksmodel.cpp.
+    plasma-workspace/libtaskmanager/waylandtasksmodel.cpp, the classes PlasmaVirtualDesktop and
+    PlasmaVirtualDesktopManagement from virtualdesktopinfo.cpp there.
 */
 
 #include "windowmodel.h"
 
+#include <qwayland-org-kde-plasma-virtual-desktop.h>
 #include <qwayland-plasma-window-management.h>
 
-#include <QDBusConnection>
-#include <QDBusMessage>
-#include <QDBusPendingCallWatcher>
-#include <QDBusPendingReply>
-#include <QDBusArgument>
-#include <QDBusServiceWatcher>
-#include <QDBusVariant>
 #include <QDataStream>
 #include <QFile>
 #include <QFileInfo>
@@ -275,8 +270,102 @@ protected:
     }
 };
 
+class PlasmaVirtualDesktop : public QObject, public QtWayland::org_kde_plasma_virtual_desktop
+{
+    Q_OBJECT
+public:
+    PlasmaVirtualDesktop(::org_kde_plasma_virtual_desktop *object, const QString &id, uint position)
+        : org_kde_plasma_virtual_desktop(object)
+        , id(id)
+        , position(position)
+    {
+    }
+    ~PlasmaVirtualDesktop() override
+    {
+        wl_proxy_destroy(reinterpret_cast<wl_proxy *>(object()));
+    }
+
+    const QString id;
+    QString name;
+    uint position;
+
+Q_SIGNALS:
+    void done();
+    void activated();
+    void outputEntered(const QString &outputName);
+
+protected:
+    void org_kde_plasma_virtual_desktop_name(const QString &name) override
+    {
+        this->name = name;
+    }
+    void org_kde_plasma_virtual_desktop_position(uint32_t index) override
+    {
+        position = index;
+    }
+    void org_kde_plasma_virtual_desktop_done() override
+    {
+        Q_EMIT done();
+    }
+    void org_kde_plasma_virtual_desktop_activated() override
+    {
+        Q_EMIT activated();
+    }
+    void org_kde_plasma_virtual_desktop_output_entered(const QString &output_name) override
+    {
+        Q_EMIT outputEntered(output_name);
+    }
+};
+
+class PlasmaVirtualDesktopManagement : public QWaylandClientExtensionTemplate<PlasmaVirtualDesktopManagement>,
+                                       public QtWayland::org_kde_plasma_virtual_desktop_management
+{
+    Q_OBJECT
+public:
+    // Version 4 tells the current desktop of every screen. An older KWin only has one for all screens.
+    static constexpr int s_version = 4;
+
+    PlasmaVirtualDesktopManagement()
+        : QWaylandClientExtensionTemplate(s_version)
+    {
+        connect(this, &QWaylandClientExtension::activeChanged, this, [this] {
+            if (!isActive()) {
+                wl_proxy_destroy(reinterpret_cast<wl_proxy *>(object()));
+            }
+        });
+        initialize();
+    }
+    ~PlasmaVirtualDesktopManagement() override
+    {
+        if (isActive()) {
+            wl_proxy_destroy(reinterpret_cast<wl_proxy *>(object()));
+        }
+    }
+
+Q_SIGNALS:
+    void desktopCreated(const QString &id, uint position);
+    void desktopRemoved(const QString &id);
+    void done();
+
+protected:
+    void org_kde_plasma_virtual_desktop_management_desktop_created(const QString &desktop_id, uint32_t position) override
+    {
+        Q_EMIT desktopCreated(desktop_id, position);
+    }
+    void org_kde_plasma_virtual_desktop_management_desktop_removed(const QString &desktop_id) override
+    {
+        Q_EMIT desktopRemoved(desktop_id);
+    }
+    void org_kde_plasma_virtual_desktop_management_done() override
+    {
+        Q_EMIT done();
+    }
+};
+
 } // namespace WindowIconBar
 
+using WindowIconBar::PlasmaVirtualDesktop;
+using WindowIconBar::PlasmaVirtualDesktopManagement;
 using WindowIconBar::PlasmaWindow;
 using WindowIconBar::PlasmaWindowManagement;
 using State = PlasmaWindow::state;
@@ -284,26 +373,22 @@ using State = PlasmaWindow::state;
 namespace
 {
 
-const QString kKWinService = QStringLiteral("org.kde.KWin");
-const QString kVirtualDesktopPath = QStringLiteral("/VirtualDesktopManager");
-const QString kVirtualDesktopInterface = QStringLiteral("org.kde.KWin.VirtualDesktopManager");
-
-// Geometry of the screen a point is on, or of the nearest screen (from libtaskmanager's tasktools.cpp)
-QRect screenGeometryAt(const QPoint &pos)
+// The screen a point is on, or the nearest one (from screenGeometry() in libtaskmanager's tasktools.cpp)
+const QScreen *screenAt(const QPoint &pos)
 {
     if (pos.isNull()) {
-        return {};
+        return nullptr;
     }
 
-    const QList<QScreen *> &screens = QGuiApplication::screens();
-    QRect screenGeometry;
+    const QList<QScreen *> screens = QGuiApplication::screens();
+    const QScreen *nearest = nullptr;
     int shortestDistance = INT_MAX;
 
     for (const QScreen *screen : screens) {
-        const QRect &geometry = screen->geometry();
+        const QRect geometry = screen->geometry();
 
         if (geometry.contains(pos)) {
-            return geometry;
+            return screen;
         }
 
         int distance = QPoint(geometry.topLeft() - pos).manhattanLength();
@@ -313,11 +398,17 @@ QRect screenGeometryAt(const QPoint &pos)
 
         if (distance < shortestDistance) {
             shortestDistance = distance;
-            screenGeometry = geometry;
+            nearest = screen;
         }
     }
 
-    return screenGeometry;
+    return nearest;
+}
+
+QRect screenGeometryAt(const QPoint &pos)
+{
+    const QScreen *screen = screenAt(pos);
+    return screen ? screen->geometry() : QRect();
 }
 
 } // namespace
@@ -325,6 +416,7 @@ QRect screenGeometryAt(const QPoint &pos)
 WindowModel::WindowModel(QObject *parent)
     : QAbstractListModel(parent)
     , m_management(std::make_unique<PlasmaWindowManagement>())
+    , m_desktopManagement(std::make_unique<PlasmaVirtualDesktopManagement>())
 {
     connect(m_management.get(), &PlasmaWindowManagement::activeChanged, this, [this] {
         // KWin restarted or the global went away: all windows are gone
@@ -342,17 +434,17 @@ WindowModel::WindowModel(QObject *parent)
         });
     });
 
-    // The current virtual desktop and the list of desktops come from KWin over D-Bus: change signals, and the
-    // values read at start. The signal connections survive a restart of KWin's service; the values are read
-    // again when it appears (also if it was not there yet at start).
-    QDBusConnection bus = QDBusConnection::sessionBus();
-    bus.connect(kKWinService, kVirtualDesktopPath, kVirtualDesktopInterface, QStringLiteral("currentChanged"),
-                this, SLOT(setCurrentVirtualDesktop(QString)));
-    bus.connect(kKWinService, kVirtualDesktopPath, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("PropertiesChanged"),
-                this, SLOT(onVirtualDesktopPropertiesChanged(QString, QVariantMap, QStringList)));
-    auto *serviceWatcher = new QDBusServiceWatcher(kKWinService, bus, QDBusServiceWatcher::WatchForRegistration, this);
-    connect(serviceWatcher, &QDBusServiceWatcher::serviceRegistered, this, &WindowModel::fetchVirtualDesktops);
-    fetchVirtualDesktops();
+    connect(m_desktopManagement.get(), &PlasmaVirtualDesktopManagement::activeChanged, this, [this] {
+        // KWin restarted or the global went away. After a restart KWin sends all desktops again.
+        m_desktops.clear();
+        m_currentDesktops.clear();
+        m_currentDesktop.clear();
+        updateVirtualDesktops();
+        onCurrentDesktopChanged();
+    });
+    connect(m_desktopManagement.get(), &PlasmaVirtualDesktopManagement::desktopCreated, this, &WindowModel::addDesktop);
+    connect(m_desktopManagement.get(), &PlasmaVirtualDesktopManagement::desktopRemoved, this, &WindowModel::removeDesktop);
+    connect(m_desktopManagement.get(), &PlasmaVirtualDesktopManagement::done, this, &WindowModel::updateVirtualDesktops);
 
     // Installed or removed applications: the names are determined again
     connect(KSycoca::self(), &KSycoca::databaseChanged, this, [this] {
@@ -365,73 +457,84 @@ WindowModel::WindowModel(QObject *parent)
     });
 
     // A window can move to another screen because the screens change
-    auto onScreensChanged = [this] {
-        if (m_filterByScreen) {
-            refilter();
-        }
-    };
-    connect(qGuiApp, &QGuiApplication::screenAdded, this, onScreensChanged);
-    connect(qGuiApp, &QGuiApplication::screenRemoved, this, onScreensChanged);
-}
-
-void WindowModel::fetchVirtualDesktops()
-{
-    QDBusMessage message = QDBusMessage::createMethodCall(kKWinService, kVirtualDesktopPath,
-                                                          QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("GetAll"));
-    message << kVirtualDesktopInterface;
-    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *call) {
-        const QDBusPendingReply<QVariantMap> reply = *call;
-        if (reply.isValid()) {
-            onVirtualDesktopPropertiesChanged(kVirtualDesktopInterface, reply.value(), {});
-        }
-        call->deleteLater();
+    connect(qGuiApp, &QGuiApplication::screenAdded, this, &WindowModel::onWindowScreenChanged);
+    connect(qGuiApp, &QGuiApplication::screenRemoved, this, [this](QScreen *screen) {
+        m_currentDesktops.remove(screen->name());
+        onWindowScreenChanged();
     });
 }
 
-void WindowModel::onVirtualDesktopPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated)
+void WindowModel::addDesktop(const QString &id, uint position)
 {
-    Q_UNUSED(invalidated)
-    if (interface != kVirtualDesktopInterface) {
+    if (std::ranges::any_of(m_desktops, [&id](const auto &desktop) { return desktop->id == id; })) {
         return;
     }
-    if (const auto it = changed.constFind(QStringLiteral("current")); it != changed.constEnd()) {
-        setCurrentVirtualDesktop(it->toString());
-    }
-    if (const auto it = changed.constFind(QStringLiteral("desktops")); it != changed.constEnd()) {
-        setVirtualDesktopsFromDBus(*it);
-    }
+    auto desktop = std::make_unique<PlasmaVirtualDesktop>(m_desktopManagement->get_virtual_desktop(id), id, position);
+
+    connect(desktop.get(), &PlasmaVirtualDesktop::done, this, &WindowModel::updateVirtualDesktops);
+    connect(desktop.get(), &PlasmaVirtualDesktop::activated, this, [this, id] {
+        m_currentDesktop = id;
+        onCurrentDesktopChanged();
+    });
+    connect(desktop.get(), &PlasmaVirtualDesktop::outputEntered, this, [this, id](const QString &outputName) {
+        m_currentDesktops.insert(outputName, id);
+        onCurrentDesktopChanged();
+    });
+
+    // Its name follows, then done(): updateVirtualDesktops()
+    m_desktops.push_back(std::move(desktop));
 }
 
-void WindowModel::setVirtualDesktopsFromDBus(const QVariant &value)
+void WindowModel::removeDesktop(const QString &id)
 {
-    if (!value.canConvert<QDBusArgument>()) {
-        return;
+    std::erase_if(m_desktops, [&id](const auto &desktop) {
+        return desktop->id == id;
+    });
+    m_currentDesktops.removeIf([&id](const auto &it) {
+        return it.value() == id;
+    });
+    if (m_currentDesktop == id) {
+        m_currentDesktop.clear();
     }
-    // a(uss): position, id, name
-    const QDBusArgument argument = value.value<QDBusArgument>();
-    QList<std::pair<uint, QVariantMap>> desktops;
-    argument.beginArray();
-    while (!argument.atEnd()) {
-        uint position = 0;
-        QString id;
-        QString name;
-        argument.beginStructure();
-        argument >> position >> id >> name;
-        argument.endStructure();
-        desktops.append({position, QVariantMap{{QStringLiteral("id"), id}, {QStringLiteral("name"), name}}});
-    }
-    argument.endArray();
-    std::ranges::stable_sort(desktops, {}, &std::pair<uint, QVariantMap>::first);
+    updateVirtualDesktops();
+    onCurrentDesktopChanged();
+}
+
+void WindowModel::updateVirtualDesktops()
+{
+    std::ranges::stable_sort(m_desktops, {}, [](const auto &desktop) {
+        return desktop->position;
+    });
 
     QVariantList list;
-    for (const auto &desktop : std::as_const(desktops)) {
-        list.append(desktop.second);
+    for (const auto &desktop : m_desktops) {
+        list.append(QVariantMap{{QStringLiteral("id"), desktop->id}, {QStringLiteral("name"), desktop->name}});
     }
     if (list != m_virtualDesktops) {
         m_virtualDesktops = list;
         Q_EMIT virtualDesktopsChanged();
     }
+}
+
+void WindowModel::onCurrentDesktopChanged()
+{
+    if (m_filterByVirtualDesktop) {
+        refilter();
+    }
+}
+
+void WindowModel::onWindowScreenChanged()
+{
+    // Every screen can have its own current desktop, so the screen matters for that filter as well
+    if (m_filterByScreen || m_filterByVirtualDesktop) {
+        refilter();
+    }
+}
+
+QString WindowModel::currentDesktopFor(const PlasmaWindow *window) const
+{
+    const QScreen *screen = screenAt(window->geometry.center());
+    return screen ? m_currentDesktops.value(screen->name(), m_currentDesktop) : m_currentDesktop;
 }
 
 WindowModel::~WindowModel()
@@ -495,25 +598,15 @@ void WindowModel::setFilterByVirtualDesktop(bool filter)
     }
 }
 
-void WindowModel::setCurrentVirtualDesktop(const QString &id)
-{
-    if (m_currentVirtualDesktop != id) {
-        m_currentVirtualDesktop = id;
-        if (m_filterByVirtualDesktop) {
-            refilter();
-        }
-        Q_EMIT currentVirtualDesktopChanged();
-    }
-}
-
 QVariantList WindowModel::virtualDesktops() const
 {
     return m_virtualDesktops;
 }
 
-QString WindowModel::currentVirtualDesktop() const
+QString WindowModel::currentVirtualDesktop(int row) const
 {
-    return m_currentVirtualDesktop;
+    const PlasmaWindow *window = windowAt(row);
+    return window ? currentDesktopFor(window) : QString();
 }
 
 QHash<int, QByteArray> WindowModel::roleNames() const
@@ -616,9 +709,7 @@ void WindowModel::addWindow(PlasmaWindow *window)
         emitChanged(window, {AppName});
     });
     connect(window, &PlasmaWindow::geometryChanged, this, [this, window] {
-        if (m_filterByScreen) {
-            refilter();
-        }
+        onWindowScreenChanged();
         emitChanged(window, {ScreenGeometry});
     });
     connect(window, &PlasmaWindow::virtualDesktopsChanged, this, [this, window] {
@@ -715,11 +806,12 @@ bool WindowModel::isShown(const PlasmaWindow *window) const
     }
 
     // Virtual desktop, as in the task manager: windows on all desktops and windows demanding attention
-    // are always shown
-    if (m_filterByVirtualDesktop && !m_currentVirtualDesktop.isEmpty() && !window->hasState(State::state_on_all_desktops)
-        && !window->virtualDesktops.isEmpty() && !window->virtualDesktops.contains(m_currentVirtualDesktop)
-        && !isDemandingAttention(window)) {
-        return false;
+    // are always shown. What counts is the current desktop of the screen the window is on, not of the bar.
+    if (m_filterByVirtualDesktop && !window->hasState(State::state_on_all_desktops) && !window->virtualDesktops.isEmpty()) {
+        const QString current = currentDesktopFor(window);
+        if (!current.isEmpty() && !window->virtualDesktops.contains(current) && !isDemandingAttention(window)) {
+            return false;
+        }
     }
 
     // Screen: the one the center of the window is on
